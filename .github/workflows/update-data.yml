@@ -38,12 +38,41 @@ jobs:
             "https://gtfs.mot.gov.il/gtfsfiles/israel-public-transportation.zip" \
             -o build/source/israel-public-transportation.zip
 
+          if ! curl -fL --retry 3 --retry-delay 5 \
+            "https://gtfs.mot.gov.il/gtfsfiles/RouteNetworksByDate.zip" \
+            -o build/source/RouteNetworksByDate.zip; then
+            rm -f build/source/RouteNetworksByDate.zip
+            echo "RouteNetworksByDate.zip unavailable, trying ClusterToLine.zip..."
+            if ! curl -fL --retry 3 --retry-delay 5 \
+              "https://gtfs.mot.gov.il/gtfsfiles/ClusterToLine.zip" \
+              -o build/source/ClusterToLine.zip; then
+              rm -f build/source/ClusterToLine.zip
+              echo "WARNING: Neither RouteNetworksByDate.zip nor ClusterToLine.zip could be downloaded."
+            fi
+          fi
+
+          if ! curl -fL --retry 3 --retry-delay 5 \
+            "https://gtfs.mot.gov.il/gtfsfiles/tarrif_2022.zip" \
+            -o build/source/tarrif_2022.zip; then
+            rm -f build/source/tarrif_2022.zip
+            echo "WARNING: tarrif_2022.zip could not be downloaded."
+          fi
+
       - name: Verify source archive
         shell: bash
         run: |
           set -euo pipefail
 
           python -m zipfile -t build/source/israel-public-transportation.zip
+
+          for optional_zip in build/source/RouteNetworksByDate.zip build/source/ClusterToLine.zip build/source/tarrif_2022.zip; do
+            if [ -f "$optional_zip" ]; then
+              if ! python -m zipfile -t "$optional_zip"; then
+                echo "WARNING: Corrupted optional archive $optional_zip, removing it."
+                rm -f "$optional_zip"
+              fi
+            fi
+          done
 
       - name: Build SQLite database
         shell: bash
@@ -55,9 +84,21 @@ jobs:
             SCRIPT="scripts/build_data.py"
           fi
 
+          EXTRA_ARGS=()
+          if [ -f "build/source/RouteNetworksByDate.zip" ]; then
+            EXTRA_ARGS+=(--route-networks build/source/RouteNetworksByDate.zip)
+          elif [ -f "build/source/ClusterToLine.zip" ]; then
+            EXTRA_ARGS+=(--route-networks build/source/ClusterToLine.zip)
+          fi
+
+          if [ -f "build/source/tarrif_2022.zip" ]; then
+            EXTRA_ARGS+=(--tariff build/source/tarrif_2022.zip)
+          fi
+
           python "$SCRIPT" \
             --gtfs build/source/israel-public-transportation.zip \
-            --output build/output/israel-transit.sqlite
+            --output build/output/israel-transit.sqlite \
+            "${EXTRA_ARGS[@]}"
 
       - name: Checkout app repository
         uses: actions/checkout@v4
@@ -289,7 +330,8 @@ jobs:
           required = {
               "agency", "routes", "stops", "calendar", "calendar_dates",
               "headsigns", "import_metadata", "route_patterns",
-              "route_pattern_stops", "timing_profiles", "pattern_schedules"
+              "route_pattern_stops", "timing_profiles", "pattern_schedules",
+              "pattern_shapes", "fare_tiers"
           }
 
           tables = {
