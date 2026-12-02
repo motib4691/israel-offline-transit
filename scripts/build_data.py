@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Build a compact, high-speed offline Israeli public-transport SQLite database (format v6).
+Build a compact, high-speed offline Israeli public-transport SQLite database (format v7).
 
 1. Filters active schedules only (yesterday to +35 days).
 2. Preserves all fields required by the app (stop_desc, platform_code, parent_station,
@@ -9,18 +9,21 @@ Build a compact, high-speed offline Israeli public-transport SQLite database (fo
 3. Replaces raw stop_times / trip_patterns with deduplicated timing_profiles and
    compressed per-pattern schedule BLOBs, eliminating multi-hundred-MB text/index bloat.
 4. Prunes inactive routes/stops while preserving active parent_station records.
+5. Adds simplified road shapes (pattern_shapes + shape_geoms), pickup/drop-off flags
+   per pattern stop, authoritative line/direction/alternative metadata, and fare_tiers.
 """
 
 import argparse
-import array
 import csv
 import io
+import math
 import os
 import re
 import sqlite3
 import sys
 import tempfile
 import zipfile
+import zlib
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -43,6 +46,26 @@ WEEKDAY_COLUMNS = (
     "friday",
     "saturday",
     "sunday",
+)
+
+CITY_DESC_REGEX = re.compile(
+    r"עיר:\s*([^\n\r]+?)(?=\s+(?:רציף|קומה|רחוב|שכונה|אזור):|$)"
+)
+
+DEFAULT_BUS_FARES = (
+    (15.0, 8.00, 90),
+    (40.0, 14.50, 0),
+    (120.0, 19.00, 0),
+    (225.0, 32.50, 0),
+    (99999.0, 74.00, 0),
+)
+
+DEFAULT_RAIL_FARES = (
+    (15.0, 11.50, 0),
+    (40.0, 21.00, 0),
+    (75.0, 27.00, 0),
+    (120.0, 30.50, 0),
+    (99999.0, 52.50, 0),
 )
 
 
@@ -83,7 +106,6 @@ def decode_svarint(buf: bytes, pos: int) -> tuple[int, int]:
 def detect_encoding(archive: zipfile.ZipFile, member_name: str) -> str:
     with archive.open(member_name, "r") as raw:
         sample = raw.read(128 * 1024)
-    # Trim potential incomplete trailing UTF-8 sequence at sample boundary
     trimmed = sample[:-4] if len(sample) > 4 else sample
     for encoding in ("utf-8-sig", "utf-8", "cp1255", "windows-1252"):
         try:
@@ -119,6 +141,16 @@ def get_col(row: list[str], col_map: dict[str, int], name: str, default: str = "
     return val.strip() if val else default
 
 
+def get_first_col(row: list[str], col_map: dict[str, int], names: tuple[str, ...], default: str = "") -> str:
+    for name in names:
+        idx = col_map.get(name)
+        if idx is not None and idx < len(row):
+            val = row[idx].strip()
+            if val:
+                return val
+    return default
+
+
 def parse_gtfs_time(value: str, row_number: int) -> int | None:
     if not value:
         return None
@@ -152,18 +184,119 @@ def find_archive_member(archive: zipfile.ZipFile, target_name: str) -> str | Non
     return None
 
 
+def extract_city_from_stop_desc(desc: str) -> str:
+    if not desc:
+        return ""
+    match = CITY_DESC_REGEX.search(desc)
+    return match.group(1).strip() if match else ""
+
+
+def _perpendicular_distance_meters(
+    pt: tuple[float, float],
+    line_start: tuple[float, float],
+    line_end: tuple[float, float],
+    cos_lat: float,
+) -> float:
+    lat_to_m = 111320.0
+    lon_to_m = 111320.0 * cos_lat
+
+    px = (pt[1] - line_start[1]) * lon_to_m
+    py = (pt[0] - line_start[0]) * lat_to_m
+    ex = (line_end[1] - line_start[1]) * lon_to_m
+    ey = (line_end[0] - line_start[0]) * lat_to_m
+
+    seg_len_sq = ex * ex + ey * ey
+    if seg_len_sq <= 1e-9:
+        return math.hypot(px, py)
+    t = max(0.0, min(1.0, (px * ex + py * ey) / seg_len_sq))
+    proj_x = t * ex
+    proj_y = t * ey
+    return math.hypot(px - proj_x, py - proj_y)
+
+
+def simplify_shape_points(
+    points: list[tuple[float, float]],
+    tolerance_meters: float = 18.0,
+) -> list[tuple[float, float]]:
+    n = len(points)
+    if n <= 2:
+        return points
+
+    cos_lat = max(0.1, math.cos(math.radians(points[0][0])))
+    keep = bytearray(n)
+    keep[0] = 1
+    keep[n - 1] = 1
+
+    stack: list[tuple[int, int]] = [(0, n - 1)]
+    while stack:
+        start_idx, end_idx = stack.pop()
+        if end_idx - start_idx <= 1:
+            continue
+        start_pt = points[start_idx]
+        end_pt = points[end_idx]
+        max_dist = -1.0
+        farthest_idx = -1
+        for i in range(start_idx + 1, end_idx):
+            d = _perpendicular_distance_meters(points[i], start_pt, end_pt, cos_lat)
+            if d > max_dist:
+                max_dist = d
+                farthest_idx = i
+        if max_dist > tolerance_meters and farthest_idx > start_idx:
+            keep[farthest_idx] = 1
+            stack.append((start_idx, farthest_idx))
+            stack.append((farthest_idx, end_idx))
+
+    return [points[i] for i in range(n) if keep[i]]
+
+
+def encode_shape_blob(points: list[tuple[float, float]]) -> bytes:
+    raw = bytearray()
+    encode_uvarint(len(points), raw)
+    prev_lat_i = 0
+    prev_lon_i = 0
+    for lat, lon in points:
+        lat_i = int(round(lat * 100000.0))
+        lon_i = int(round(lon * 100000.0))
+        encode_svarint(lat_i - prev_lat_i, raw)
+        encode_svarint(lon_i - prev_lon_i, raw)
+        prev_lat_i = lat_i
+        prev_lon_i = lon_i
+
+    raw_bytes = bytes(raw)
+    compressed = zlib.compress(raw_bytes, level=6)
+    if len(compressed) + 1 < len(raw_bytes):
+        return b"\x01" + compressed
+    return b"\x00" + raw_bytes
+
+
+def decode_shape_blob(blob: bytes) -> list[tuple[float, float]]:
+    if not blob:
+        return []
+    mode = blob[0]
+    payload = blob[1:]
+    if mode == 1:
+        payload = zlib.decompress(payload)
+    elif mode != 0:
+        raise ValueError(f"Unknown shape encoding mode: {mode}")
+
+    count, pos = decode_uvarint(payload, 0)
+    points: list[tuple[float, float]] = []
+    cur_lat = 0
+    cur_lon = 0
+    for _ in range(count):
+        dlat, pos = decode_svarint(payload, pos)
+        dlon, pos = decode_svarint(payload, pos)
+        cur_lat += dlat
+        cur_lon += dlon
+        points.append((cur_lat / 100000.0, cur_lon / 100000.0))
+    return points
+
+
 def load_services(
     archive: zipfile.ZipFile,
     min_date_int: int,
     max_date_int: int,
 ) -> tuple[dict[str, int], list[tuple[int, int, int, int]], list[tuple[int, int, int]]]:
-    """
-    Loads active calendar and calendar_dates within [min_date_int, max_date_int],
-    deduplicates identical schedules, and returns:
-      - service_id_to_idx: dict[str, int]
-      - calendar_rows: list[(service_idx, weekday_mask, start_date_int, end_date_int)]
-      - calendar_date_rows: list[(service_idx, date_int, exception_type)]
-    """
     raw_calendars: dict[str, tuple[int, int, int]] = {}
     calendar_member = find_archive_member(archive, "calendar.txt")
     if not calendar_member:
@@ -232,7 +365,6 @@ def load_services(
     for s_id in sorted(candidate_service_ids):
         cal_tuple = raw_calendars.get(s_id, (0, min_date_int, max_date_int))
         mask, start_int, end_int = cal_tuple
-        # Deduplicate exceptions by date (keep last if duplicate)
         ex_map = {d: ex for d, ex in raw_exceptions.get(s_id, ())}
         sorted_ex = tuple(sorted(ex_map.items()))
         if mask == 0 and not any(ex == 1 for _, ex in sorted_ex):
@@ -306,6 +438,158 @@ def load_routes(archive: zipfile.ZipFile) -> dict[str, tuple[str, str, str, str,
     return routes
 
 
+def load_route_networks_metadata(
+    route_networks_path: Path | None,
+) -> dict[str, tuple[str, str, str]]:
+    """
+    Loads authoritative (office_line_id, direction_code, line_alternative)
+    keyed by GTFS route_id from RouteNetworksByDate.zip or ClusterToLine.zip.
+    """
+    if not route_networks_path or not route_networks_path.is_file():
+        return {}
+
+    result: dict[str, tuple[str, str, str]] = {}
+    try:
+        with zipfile.ZipFile(route_networks_path, "r") as rn_zip:
+            candidate_members = [
+                name for name in rn_zip.namelist()
+                if not name.endswith("/") and name.lower().endswith((".txt", ".csv"))
+            ]
+            if not candidate_members:
+                return {}
+
+            member = next(
+                (m for m in candidate_members if "routenetwork" in m.lower() or "clustertoline" in m.lower()),
+                candidate_members[0],
+            )
+            raw_s, text_s, reader = open_csv_reader(rn_zip, member)
+            try:
+                headers = next(reader, [])
+                col_map = normalize_headers(headers)
+                for row in reader:
+                    if not row:
+                        continue
+                    r_id = get_first_col(row, col_map, ("route_id", "routeid", "gtfs_route_id"))
+                    if not r_id:
+                        continue
+                    office_id = get_first_col(
+                        row,
+                        col_map,
+                        ("officelineid", "office_line_id", "line_ref", "makat", "catalog"),
+                    )
+                    direction = get_first_col(
+                        row,
+                        col_map,
+                        ("direction", "direction_id", "dir"),
+                    )
+                    alternative = get_first_col(
+                        row,
+                        col_map,
+                        ("linealternative", "line_alternative", "alternative", "alt"),
+                    )
+                    if office_id or direction or alternative:
+                        result[r_id] = (office_id, direction, alternative)
+            finally:
+                text_s.close()
+                raw_s.close()
+        print(f"Loaded authoritative route metadata entries: {len(result):,} from {route_networks_path.name}")
+    except Exception as exc:
+        print(f"WARNING: Failed reading {route_networks_path.name}: {exc}")
+
+    return result
+
+
+def load_fare_tiers(
+    gtfs_archive: zipfile.ZipFile,
+    tariff_path: Path | None,
+) -> list[tuple[str, int, float, float, int]]:
+    """
+    Extracts concise fare tiers (<= 10 rows total) for 'bus' and 'rail'.
+    Uses fare_attributes.txt from GTFS for uniform bus/light-rail distance tiers,
+    and tarrif_2022.zip (if present) or official defaults as fallback.
+    """
+    bus_prices: list[float] = []
+    fare_attr_member = find_archive_member(gtfs_archive, "fare_attributes.txt")
+    if fare_attr_member:
+        raw_s, text_s, reader = open_csv_reader(gtfs_archive, fare_attr_member)
+        try:
+            headers = next(reader, [])
+            col_map = normalize_headers(headers)
+            unique_prices: set[float] = set()
+            for row in reader:
+                if not row:
+                    continue
+                price_str = get_col(row, col_map, "price")
+                currency = get_col(row, col_map, "currency_type", "ILS").upper()
+                if currency and currency != "ILS":
+                    continue
+                price_val = parse_optional_float(price_str)
+                if price_val is not None and 2.0 <= price_val <= 150.0:
+                    unique_prices.add(round(price_val, 2))
+            if len(unique_prices) >= len(DEFAULT_BUS_FARES):
+                sorted_p = sorted(unique_prices)
+                # Standard Israeli reform has 5 distance tiers; take exact 5 if matched
+                if len(sorted_p) == len(DEFAULT_BUS_FARES):
+                    bus_prices = sorted_p
+                else:
+                    # Keep the canonical tier prices closest to known tier structure if extra special fares exist
+                    filtered = [p for p in sorted_p if p >= 5.5]
+                    if len(filtered) >= len(DEFAULT_BUS_FARES):
+                        bus_prices = filtered[:len(DEFAULT_BUS_FARES) - 1] + [filtered[-1]]
+        except Exception as exc:
+            print(f"WARNING: Could not parse fare_attributes.txt: {exc}")
+        finally:
+            text_s.close()
+            raw_s.close()
+
+    rail_prices: list[float] = []
+    if tariff_path and tariff_path.is_file():
+        try:
+            with zipfile.ZipFile(tariff_path, "r") as t_zip:
+                for member in t_zip.namelist():
+                    if member.endswith("/") or not member.lower().endswith((".txt", ".csv")):
+                        continue
+                    raw_s, text_s, reader = open_csv_reader(t_zip, member)
+                    try:
+                        headers = next(reader, [])
+                        col_map = normalize_headers(headers)
+                        # Look for explicit rail/train fare rows if present in tariff archive
+                        found_rail: set[float] = set()
+                        for row in reader:
+                            if not row:
+                                continue
+                            joined = " ".join(row).lower()
+                            if "rail" in joined or "רכבת" in joined:
+                                for col_name in ("price", "fare", "amount", "tariff", "single_price"):
+                                    p_val = parse_optional_float(get_col(row, col_map, col_name))
+                                    if p_val is not None and 5.0 <= p_val <= 120.0:
+                                        found_rail.add(round(p_val, 2))
+                        if len(found_rail) == len(DEFAULT_RAIL_FARES):
+                            rail_prices = sorted(found_rail)
+                            break
+                    finally:
+                        text_s.close()
+                        raw_s.close()
+        except Exception as exc:
+            print(f"WARNING: Could not inspect {tariff_path.name}: {exc}")
+
+    rows: list[tuple[str, int, float, float, int]] = []
+    for idx, (max_km, def_price, transfer_mins) in enumerate(DEFAULT_BUS_FARES):
+        price = bus_prices[idx] if len(bus_prices) == len(DEFAULT_BUS_FARES) else def_price
+        rows.append(("bus", idx, max_km, price, transfer_mins))
+
+    for idx, (max_km, def_price, transfer_mins) in enumerate(DEFAULT_RAIL_FARES):
+        price = rail_prices[idx] if len(rail_prices) == len(DEFAULT_RAIL_FARES) else def_price
+        rows.append(("rail", idx, max_km, price, transfer_mins))
+
+    print(
+        "Fare tiers prepared: "
+        f"bus={[r[3] for r in rows if r[0] == 'bus']}, "
+        f"rail={[r[3] for r in rows if r[0] == 'rail']}"
+    )
+    return rows
+
+
 def load_stops(archive: zipfile.ZipFile) -> tuple[
     dict[str, int],
     list[tuple[str, str, str, float | None, float | None, str, str, str]],
@@ -352,7 +636,7 @@ def load_active_trips(
     raw_routes: dict[str, tuple[str, str, str, str, str]],
 ) -> tuple[
     dict[str, int],
-    list[tuple[str, int, str, int]],
+    list[tuple[str, int, str, int, str]],
     list[str],
 ]:
     member = find_archive_member(archive, "trips.txt")
@@ -360,7 +644,7 @@ def load_active_trips(
         raise ValueError("Missing required GTFS file: trips.txt")
 
     trip_id_to_idx: dict[str, int] = {}
-    trip_meta: list[tuple[str, int, str, int]] = []
+    trip_meta: list[tuple[str, int, str, int, str]] = []
     headsign_to_idx: dict[str, int] = {"": 0}
     headsigns: list[str] = [""]
 
@@ -382,6 +666,7 @@ def load_active_trips(
 
             direction_id = get_col(row, col_map, "direction_id")
             headsign = get_col(row, col_map, "trip_headsign")
+            shape_id = get_col(row, col_map, "shape_id")
             h_idx = headsign_to_idx.get(headsign)
             if h_idx is None:
                 h_idx = len(headsigns)
@@ -390,7 +675,7 @@ def load_active_trips(
 
             t_idx = len(trip_meta)
             trip_id_to_idx[t_id] = t_idx
-            trip_meta.append((r_id, s_idx, direction_id, h_idx))
+            trip_meta.append((r_id, s_idx, direction_id, h_idx, shape_id))
     finally:
         text_s.close()
         raw_s.close()
@@ -399,11 +684,23 @@ def load_active_trips(
     return trip_id_to_idx, trip_meta, headsigns
 
 
-def build_database(gtfs_path: Path, output_path: Path) -> None:
+def format_seconds_hhmm(sec: int) -> str:
+    total_mins = (sec // 60) % (24 * 60)
+    return f"{total_mins // 60:02d}:{total_mins % 60:02d}"
+
+
+def build_database(
+    gtfs_path: Path,
+    output_path: Path,
+    route_networks_path: Path | None = None,
+    tariff_path: Path | None = None,
+) -> None:
     today = datetime.now(timezone.utc).date()
     min_date_int = int((today - timedelta(days=1)).strftime("%Y%m%d"))
     max_date_int = int((today + timedelta(days=35)).strftime("%Y%m%d"))
     print(f"Date window for active schedules: {min_date_int} to {max_date_int}")
+
+    route_network_meta = load_route_networks_metadata(route_networks_path)
 
     with zipfile.ZipFile(gtfs_path, "r") as archive:
         bad = archive.testzip()
@@ -422,12 +719,21 @@ def build_database(gtfs_path: Path, output_path: Path) -> None:
 
         agencies = load_agencies(archive)
         raw_routes = load_routes(archive)
+        fare_tier_rows = load_fare_tiers(archive, tariff_path)
         stop_id_to_raw_idx, raw_stops = load_stops(archive)
         trip_id_to_idx, trip_meta, headsigns = load_active_trips(
             archive, service_id_to_idx, raw_routes
         )
         if not trip_meta:
             raise ValueError("No active trips found inside the target date window")
+
+        # Resolve city for each raw stop (including parent fallback)
+        raw_stop_cities = [extract_city_from_stop_desc(s[6]) for s in raw_stops]
+        for idx, st in enumerate(raw_stops):
+            if not raw_stop_cities[idx] and st[5]:
+                parent_idx = stop_id_to_raw_idx.get(st[5])
+                if parent_idx is not None:
+                    raw_stop_cities[idx] = raw_stop_cities[parent_idx]
 
         # Stream stop_times into a compact integer temp SQLite table to keep RAM low
         # and guarantee correct (t_idx, stop_sequence) ordering even on unsorted feeds.
@@ -448,7 +754,8 @@ def build_database(gtfs_path: Path, output_path: Path) -> None:
                     seq INTEGER NOT NULL,
                     s_idx INTEGER NOT NULL,
                     arr INTEGER NOT NULL,
-                    dep INTEGER NOT NULL
+                    dep INTEGER NOT NULL,
+                    flags INTEGER NOT NULL
                 )
                 """
             )
@@ -464,6 +771,8 @@ def build_database(gtfs_path: Path, output_path: Path) -> None:
                 seq_col = col_map.get("stop_sequence")
                 arr_col = col_map.get("arrival_time")
                 dep_col = col_map.get("departure_time")
+                pickup_col = col_map.get("pickup_type")
+                dropoff_col = col_map.get("drop_off_type")
                 if None in (t_col, s_col, seq_col, arr_col, dep_col):
                     raise ValueError("stop_times.txt is missing required columns")
 
@@ -497,14 +806,20 @@ def build_database(gtfs_path: Path, output_path: Path) -> None:
                     if dep is None:
                         dep = arr
 
-                    batch.append((t_idx, seq, s_idx, arr, dep))
+                    pickup_val = row[pickup_col].strip() if pickup_col is not None and pickup_col < len(row) else ""
+                    dropoff_val = row[dropoff_col].strip() if dropoff_col is not None and dropoff_col < len(row) else ""
+                    pickup_allowed = 0 if pickup_val == "1" else 1
+                    dropoff_allowed = 0 if dropoff_val == "1" else 2
+                    flags = pickup_allowed | dropoff_allowed
+
+                    batch.append((t_idx, seq, s_idx, arr, dep, flags))
                     inserted_st += 1
                     if len(batch) >= 50000:
-                        tmp_conn.executemany("INSERT INTO st VALUES (?, ?, ?, ?, ?)", batch)
+                        tmp_conn.executemany("INSERT INTO st VALUES (?, ?, ?, ?, ?, ?)", batch)
                         batch.clear()
 
                 if batch:
-                    tmp_conn.executemany("INSERT INTO st VALUES (?, ?, ?, ?, ?)", batch)
+                    tmp_conn.executemany("INSERT INTO st VALUES (?, ?, ?, ?, ?, ?)", batch)
                     batch.clear()
             finally:
                 text_s.close()
@@ -519,41 +834,66 @@ def build_database(gtfs_path: Path, output_path: Path) -> None:
             # Build patterns, deduplicated timing profiles, and per-pattern trips
             pattern_key_to_id: dict[tuple, int] = {}
             pattern_stops_raw: dict[int, tuple[int, ...]] = {}
+            pattern_flags_raw: dict[int, tuple[int, ...]] = {}
             pattern_route_dir: dict[int, tuple[str, str]] = {}
             pattern_headsign_counts: dict[int, Counter] = defaultdict(Counter)
+            pattern_shape_counts: dict[int, Counter] = defaultdict(Counter)
 
             profile_bytes_to_id: dict[bytes, int] = {}
-            profile_list: list[tuple[int, int, bytes]] = []  # (profile_id, stop_count, blob)
+            profile_list: list[tuple[int, int, bytes]] = []
 
             pattern_trips: dict[int, list[tuple[int, int, int, int]]] = defaultdict(list)
+
+            # Route-level stats from real trips & stops
+            route_trip_counts: Counter = Counter()
+            route_min_start: dict[str, int] = {}
+            route_max_start: dict[str, int] = {}
+            route_service_mask_union: dict[str, int] = defaultdict(int)
+            route_first_stop_counts: dict[str, Counter] = defaultdict(Counter)
+            route_last_stop_counts: dict[str, Counter] = defaultdict(Counter)
+
+            cal_mask_by_idx = {c[0]: c[1] for c in calendar_rows}
 
             used_raw_stop_indices: set[int] = set()
             used_route_ids: set[str] = set()
             sample_checks: list[tuple[int, int, int, int, list[tuple[int, int]]]] = []
 
-            def flush_trip(t_idx: int | None, stops_seq: list[tuple[int, int, int]]) -> None:
+            def flush_trip(t_idx: int | None, stops_seq: list[tuple[int, int, int, int]]) -> None:
                 if t_idx is None or len(stops_seq) < 2:
                     return
 
-                r_id, s_idx_cal, dir_id, h_idx = trip_meta[t_idx]
+                r_id, s_idx_cal, dir_id, h_idx, shape_id = trip_meta[t_idx]
                 start_sec = stops_seq[0][2]
 
                 stop_tuple = tuple(item[0] for item in stops_seq)
-                p_key = (r_id, dir_id, stop_tuple)
+                flags_tuple = tuple(item[3] for item in stops_seq)
+                p_key = (r_id, dir_id, stop_tuple, flags_tuple)
                 p_id = pattern_key_to_id.get(p_key)
                 if p_id is None:
                     p_id = len(pattern_key_to_id) + 1
                     pattern_key_to_id[p_key] = p_id
                     pattern_stops_raw[p_id] = stop_tuple
+                    pattern_flags_raw[p_id] = flags_tuple
                     pattern_route_dir[p_id] = (r_id, dir_id)
                     used_raw_stop_indices.update(stop_tuple)
                     used_route_ids.add(r_id)
 
                 pattern_headsign_counts[p_id][h_idx] += 1
+                if shape_id:
+                    pattern_shape_counts[p_id][shape_id] += 1
+
+                route_trip_counts[r_id] += 1
+                if r_id not in route_min_start or start_sec < route_min_start[r_id]:
+                    route_min_start[r_id] = start_sec
+                if r_id not in route_max_start or start_sec > route_max_start[r_id]:
+                    route_max_start[r_id] = start_sec
+                route_service_mask_union[r_id] |= cal_mask_by_idx.get(s_idx_cal, 0)
+                route_first_stop_counts[r_id][stop_tuple[0]] += 1
+                route_last_stop_counts[r_id][stop_tuple[-1]] += 1
 
                 prof_buf = bytearray()
                 prev_dep = start_sec
-                for _, arr_sec, dep_sec in stops_seq:
+                for _, arr_sec, dep_sec, _ in stops_seq:
                     encode_svarint(arr_sec - prev_dep, prof_buf)
                     encode_svarint(dep_sec - arr_sec, prof_buf)
                     prev_dep = dep_sec
@@ -567,9 +907,8 @@ def build_database(gtfs_path: Path, output_path: Path) -> None:
 
                 pattern_trips[p_id].append((start_sec, s_idx_cal, prof_id, h_idx))
 
-                # Collect diverse sample trips (including dwell > 0 and overnight >= 86400) for validation
                 if len(sample_checks) < 200:
-                    has_dwell = any(d > a for _, a, d in stops_seq)
+                    has_dwell = any(d > a for _, a, d, _ in stops_seq)
                     is_overnight = start_sec >= 86400
                     if len(sample_checks) < 100 or has_dwell or is_overnight:
                         sample_checks.append(
@@ -578,21 +917,125 @@ def build_database(gtfs_path: Path, output_path: Path) -> None:
                                 start_sec,
                                 s_idx_cal,
                                 prof_id,
-                                [(a, d) for _, a, d in stops_seq],
+                                [(a, d) for _, a, d, _ in stops_seq],
                             )
                         )
 
             cur_t_idx: int | None = None
-            cur_stops: list[tuple[int, int, int]] = []
-            for t_idx, s_idx, arr_sec, dep_sec in tmp_conn.execute(
-                "SELECT t_idx, s_idx, arr, dep FROM st ORDER BY t_idx, seq"
+            cur_stops: list[tuple[int, int, int, int]] = []
+            for t_idx, s_idx, arr_sec, dep_sec, flags in tmp_conn.execute(
+                "SELECT t_idx, s_idx, arr, dep, flags FROM st ORDER BY t_idx, seq"
             ):
                 if t_idx != cur_t_idx:
                     flush_trip(cur_t_idx, cur_stops)
                     cur_t_idx = t_idx
                     cur_stops = []
-                cur_stops.append((s_idx, arr_sec, dep_sec))
+                cur_stops.append((s_idx, arr_sec, dep_sec, flags))
             flush_trip(cur_t_idx, cur_stops)
+
+            # Determine active shape_ids and stream shapes.txt into tmp_conn if available
+            pattern_top_shape: dict[int, str] = {}
+            needed_shape_ids: set[str] = set()
+            for p_id, sh_counts in pattern_shape_counts.items():
+                if sh_counts:
+                    top_sh = sh_counts.most_common(1)[0][0]
+                    pattern_top_shape[p_id] = top_sh
+                    needed_shape_ids.add(top_sh)
+
+            shape_id_to_idx: dict[str, int] = {
+                sh_id: idx for idx, sh_id in enumerate(sorted(needed_shape_ids))
+            }
+            shape_geoms_rows: list[tuple[int, bytes]] = []
+            valid_shape_indices: set[int] = set()
+            sample_shape_checks: list[tuple[int, list[tuple[float, float]]]] = []
+
+            shapes_member = find_archive_member(archive, "shapes.txt")
+            if shapes_member and shape_id_to_idx:
+                print(f"Streaming shapes.txt for {len(shape_id_to_idx):,} active shapes...")
+                tmp_conn.execute("DROP TABLE st")
+                tmp_conn.execute(
+                    """
+                    CREATE TABLE sh (
+                        sh_idx INTEGER NOT NULL,
+                        seq INTEGER NOT NULL,
+                        lat REAL NOT NULL,
+                        lon REAL NOT NULL
+                    )
+                    """
+                )
+
+                raw_s, text_s, reader = open_csv_reader(archive, shapes_member)
+                inserted_sh = 0
+                try:
+                    headers = next(reader, [])
+                    col_map = normalize_headers(headers)
+                    sh_id_col = col_map.get("shape_id")
+                    sh_lat_col = col_map.get("shape_pt_lat")
+                    sh_lon_col = col_map.get("shape_pt_lon")
+                    sh_seq_col = col_map.get("shape_pt_sequence")
+                    if None not in (sh_id_col, sh_lat_col, sh_lon_col, sh_seq_col):
+                        batch = []
+                        row_num = 1
+                        for row in reader:
+                            row_num += 1
+                            if not row:
+                                continue
+                            sh_id = row[sh_id_col].strip() if sh_id_col < len(row) else ""
+                            sh_idx = shape_id_to_idx.get(sh_id)
+                            if sh_idx is None:
+                                continue
+                            lat_v = parse_optional_float(row[sh_lat_col].strip() if sh_lat_col < len(row) else "")
+                            lon_v = parse_optional_float(row[sh_lon_col].strip() if sh_lon_col < len(row) else "")
+                            seq_str = row[sh_seq_col].strip() if sh_seq_col < len(row) else ""
+                            if lat_v is None or lon_v is None or not seq_str:
+                                continue
+                            seq_v = parse_nonnegative_int(seq_str, "shape_pt_sequence", row_num)
+                            batch.append((sh_idx, seq_v, lat_v, lon_v))
+                            inserted_sh += 1
+                            if len(batch) >= 50000:
+                                tmp_conn.executemany("INSERT INTO sh VALUES (?, ?, ?, ?)", batch)
+                                batch.clear()
+                        if batch:
+                            tmp_conn.executemany("INSERT INTO sh VALUES (?, ?, ?, ?)", batch)
+                            batch.clear()
+                finally:
+                    text_s.close()
+                    raw_s.close()
+
+                tmp_conn.commit()
+                print(f"Filtered active shape points: {inserted_sh:,}")
+                tmp_conn.execute("CREATE INDEX idx_sh_idx_seq ON sh(sh_idx, seq)")
+                tmp_conn.commit()
+
+                def flush_shape(sh_idx: int | None, pts: list[tuple[float, float]]) -> None:
+                    if sh_idx is None or len(pts) < 2:
+                        return
+                    simplified = simplify_shape_points(pts, tolerance_meters=18.0)
+                    if len(simplified) < 2:
+                        return
+                    blob = encode_shape_blob(simplified)
+                    shape_geoms_rows.append((sh_idx, blob))
+                    valid_shape_indices.add(sh_idx)
+                    if len(sample_shape_checks) < 30:
+                        expected_decoded = [
+                            (round(lat * 100000.0) / 100000.0, round(lon * 100000.0) / 100000.0)
+                            for lat, lon in simplified
+                        ]
+                        sample_shape_checks.append((sh_idx, expected_decoded))
+
+                cur_sh_idx: int | None = None
+                cur_pts: list[tuple[float, float]] = []
+                for sh_idx, lat_v, lon_v in tmp_conn.execute(
+                    "SELECT sh_idx, lat, lon FROM sh ORDER BY sh_idx, seq"
+                ):
+                    if sh_idx != cur_sh_idx:
+                        flush_shape(cur_sh_idx, cur_pts)
+                        cur_sh_idx = sh_idx
+                        cur_pts = []
+                    cur_pts.append((lat_v, lon_v))
+                flush_shape(cur_sh_idx, cur_pts)
+
+                print(f"Compressed {len(shape_geoms_rows):,} unique road shapes.")
 
             tmp_conn.close()
         finally:
@@ -614,7 +1057,6 @@ def build_database(gtfs_path: Path, output_path: Path) -> None:
                     kept_raw_stop_indices.add(parent_raw_idx)
                     queue.append(parent_raw_idx)
 
-        # Dense stop_idx (0 .. N_stops - 1) and route_idx (0 .. N_routes - 1)
         raw_to_dense_stop: dict[int, int] = {}
         final_stops_rows = []
         for dense_idx, raw_idx in enumerate(sorted(kept_raw_stop_indices)):
@@ -624,15 +1066,90 @@ def build_database(gtfs_path: Path, output_path: Path) -> None:
                 (dense_idx, s_id, s_code, s_name, s_lat, s_lon, parent_st, s_desc, p_code)
             )
 
+        # Build authoritative route metadata + cities + primary/time-window indicators
+        route_resolved_meta: dict[str, tuple[str, str, str, str, str]] = {}
+        group_routes_by_line_dir: dict[tuple[str, str], list[str]] = defaultdict(list)
+
+        for r_id in used_route_ids:
+            agency_id, short_name, long_name, route_type, route_desc = raw_routes[r_id]
+            auth = route_network_meta.get(r_id)
+            if auth:
+                office_id, dir_code, alt_code = auth
+            else:
+                desc_parts = [p.strip() for p in re.split(r"[-–]", route_desc)]
+                office_id = desc_parts[0] if len(desc_parts) >= 1 else ""
+                dir_code = desc_parts[1] if len(desc_parts) >= 2 else ""
+                alt_code = desc_parts[2] if len(desc_parts) >= 3 else ""
+
+            orig_city = ""
+            if route_first_stop_counts[r_id]:
+                top_first_stop = route_first_stop_counts[r_id].most_common(1)[0][0]
+                orig_city = raw_stop_cities[top_first_stop]
+
+            dest_city = ""
+            if route_last_stop_counts[r_id]:
+                top_last_stop = route_last_stop_counts[r_id].most_common(1)[0][0]
+                dest_city = raw_stop_cities[top_last_stop]
+
+            route_resolved_meta[r_id] = (office_id, dir_code, alt_code, orig_city, dest_city)
+            if office_id:
+                group_routes_by_line_dir[(office_id, dir_code)].append(r_id)
+
+        primary_route_ids: set[str] = set()
+        for (office_id, dir_code), r_ids in group_routes_by_line_dir.items():
+            best_r_id = max(
+                r_ids,
+                key=lambda rid: (
+                    1 if route_resolved_meta[rid][2] in ("", "#", "0", "1", "2") else 0,
+                    route_trip_counts[rid],
+                    rid,
+                ),
+            )
+            primary_route_ids.add(best_r_id)
+
         route_id_to_idx: dict[str, int] = {}
         final_routes_rows = []
         used_agency_ids: set[str] = set()
+
         for dense_r_idx, r_id in enumerate(sorted(used_route_ids)):
             route_id_to_idx[r_id] = dense_r_idx
             agency_id, short_name, long_name, route_type, route_desc = raw_routes[r_id]
+            office_id, dir_code, alt_code, orig_city, dest_city = route_resolved_meta[r_id]
             used_agency_ids.add(agency_id)
+
+            is_primary = 1 if (not office_id or r_id in primary_route_ids) else 0
+            active_window = ""
+            if not is_primary:
+                min_s = route_min_start.get(r_id)
+                max_s = route_max_start.get(r_id)
+                mask_u = route_service_mask_union.get(r_id, 0)
+                if mask_u == (1 << 5):  # Saturday only
+                    active_window = "שבת/מוצ״ש"
+                elif mask_u == (1 << 4):  # Friday only
+                    active_window = "יום שישי"
+                elif min_s is not None and max_s is not None and (max_s - min_s) <= 5 * 3600:
+                    if min_s == max_s:
+                        active_window = f"בשעה {format_seconds_hhmm(min_s)}"
+                    else:
+                        active_window = f"{format_seconds_hhmm(min_s)}–{format_seconds_hhmm(max_s)}"
+
             final_routes_rows.append(
-                (dense_r_idx, r_id, agency_id, short_name, long_name, route_type, route_desc)
+                (
+                    dense_r_idx,
+                    r_id,
+                    agency_id,
+                    short_name,
+                    long_name,
+                    route_type,
+                    route_desc,
+                    office_id,
+                    dir_code,
+                    alt_code,
+                    orig_city,
+                    dest_city,
+                    active_window,
+                    is_primary,
+                )
             )
 
         final_agency_rows = [
@@ -640,7 +1157,6 @@ def build_database(gtfs_path: Path, output_path: Path) -> None:
             for a_id in sorted(used_agency_ids)
         ]
 
-        # Build output SQLite database
         output_path.parent.mkdir(parents=True, exist_ok=True)
         if output_path.exists():
             output_path.unlink()
@@ -676,7 +1192,14 @@ def build_database(gtfs_path: Path, output_path: Path) -> None:
                     route_short_name TEXT NOT NULL,
                     route_long_name TEXT NOT NULL,
                     route_type TEXT NOT NULL,
-                    route_desc TEXT NOT NULL
+                    route_desc TEXT NOT NULL,
+                    office_line_id TEXT NOT NULL DEFAULT '',
+                    direction_code TEXT NOT NULL DEFAULT '',
+                    line_alternative TEXT NOT NULL DEFAULT '',
+                    origin_city TEXT NOT NULL DEFAULT '',
+                    dest_city TEXT NOT NULL DEFAULT '',
+                    active_window TEXT NOT NULL DEFAULT '',
+                    is_primary_alt INTEGER NOT NULL DEFAULT 1
                 )
                 """
             )
@@ -740,6 +1263,7 @@ def build_database(gtfs_path: Path, output_path: Path) -> None:
                     pattern_id INTEGER NOT NULL,
                     stop_sequence INTEGER NOT NULL,
                     stop_idx INTEGER NOT NULL,
+                    flags INTEGER NOT NULL DEFAULT 3,
                     PRIMARY KEY (pattern_id, stop_sequence)
                 ) WITHOUT ROWID
                 """
@@ -762,10 +1286,39 @@ def build_database(gtfs_path: Path, output_path: Path) -> None:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE shape_geoms (
+                    shape_idx INTEGER PRIMARY KEY,
+                    geom BLOB NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE pattern_shapes (
+                    pattern_id INTEGER PRIMARY KEY,
+                    shape_idx INTEGER NOT NULL
+                ) WITHOUT ROWID
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE fare_tiers (
+                    mode TEXT NOT NULL,
+                    tier_index INTEGER NOT NULL,
+                    max_km REAL NOT NULL,
+                    price_nis REAL NOT NULL,
+                    transfer_minutes INTEGER NOT NULL,
+                    PRIMARY KEY (mode, tier_index)
+                ) WITHOUT ROWID
+                """
+            )
 
             conn.executemany("INSERT INTO agency VALUES (?, ?)", final_agency_rows)
             conn.executemany(
-                "INSERT INTO routes VALUES (?, ?, ?, ?, ?, ?, ?)", final_routes_rows
+                "INSERT INTO routes VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                final_routes_rows,
             )
             conn.executemany(
                 "INSERT INTO stops VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", final_stops_rows
@@ -779,9 +1332,12 @@ def build_database(gtfs_path: Path, output_path: Path) -> None:
                 [(idx, text) for idx, text in enumerate(headsigns)],
             )
             conn.executemany("INSERT INTO timing_profiles VALUES (?, ?, ?)", profile_list)
+            conn.executemany("INSERT INTO shape_geoms VALUES (?, ?)", shape_geoms_rows)
+            conn.executemany("INSERT INTO fare_tiers VALUES (?, ?, ?, ?, ?)", fare_tier_rows)
 
             pattern_rows = []
             pattern_stop_rows = []
+            pattern_shape_rows = []
             schedule_rows = []
             total_trips_encoded = 0
 
@@ -789,11 +1345,18 @@ def build_database(gtfs_path: Path, output_path: Path) -> None:
                 r_id, dir_id = pattern_route_dir[p_id]
                 r_idx = route_id_to_idx[r_id]
                 stop_tuple = pattern_stops_raw[p_id]
+                flags_tuple = pattern_flags_raw[p_id]
                 top_headsign = pattern_headsign_counts[p_id].most_common(1)[0][0]
                 pattern_rows.append((p_id, r_idx, dir_id, top_headsign, len(stop_tuple)))
 
-                for seq_idx, raw_s_idx in enumerate(stop_tuple, start=1):
-                    pattern_stop_rows.append((p_id, seq_idx, raw_to_dense_stop[raw_s_idx]))
+                for seq_idx, (raw_s_idx, st_flags) in enumerate(zip(stop_tuple, flags_tuple), start=1):
+                    pattern_stop_rows.append((p_id, seq_idx, raw_to_dense_stop[raw_s_idx], st_flags))
+
+                top_shape_id = pattern_top_shape.get(p_id)
+                if top_shape_id is not None:
+                    sh_idx = shape_id_to_idx.get(top_shape_id)
+                    if sh_idx is not None and sh_idx in valid_shape_indices:
+                        pattern_shape_rows.append((p_id, sh_idx))
 
                 trips_for_pattern = pattern_trips[p_id]
                 trips_for_pattern.sort()
@@ -811,15 +1374,16 @@ def build_database(gtfs_path: Path, output_path: Path) -> None:
 
             conn.executemany("INSERT INTO route_patterns VALUES (?, ?, ?, ?, ?)", pattern_rows)
             conn.executemany(
-                "INSERT INTO route_pattern_stops VALUES (?, ?, ?)", pattern_stop_rows
+                "INSERT INTO route_pattern_stops VALUES (?, ?, ?, ?)", pattern_stop_rows
             )
+            conn.executemany("INSERT INTO pattern_shapes VALUES (?, ?)", pattern_shape_rows)
             conn.executemany("INSERT INTO pattern_schedules VALUES (?, ?, ?)", schedule_rows)
 
             metadata = {
                 "created_utc": datetime.now(timezone.utc).isoformat(),
                 "gtfs_source": gtfs_path.name,
-                "gtfs_tables": "agency,routes,stops,calendar,calendar_dates,headsigns,route_patterns,route_pattern_stops,timing_profiles,pattern_schedules",
-                "format_version": "6",
+                "gtfs_tables": "agency,routes,stops,calendar,calendar_dates,headsigns,route_patterns,route_pattern_stops,timing_profiles,pattern_schedules,shape_geoms,pattern_shapes,fare_tiers",
+                "format_version": "7",
                 "fast_storage": "true",
                 "min_service_date": str(min_date_int),
                 "max_service_date": str(max_date_int),
@@ -827,6 +1391,7 @@ def build_database(gtfs_path: Path, output_path: Path) -> None:
                 "route_count": str(len(final_routes_rows)),
                 "pattern_count": str(len(pattern_rows)),
                 "trip_count": str(total_trips_encoded),
+                "shape_count": str(len(shape_geoms_rows)),
             }
             conn.executemany(
                 "INSERT INTO import_metadata (key, value) VALUES (?, ?)",
@@ -840,6 +1405,7 @@ def build_database(gtfs_path: Path, output_path: Path) -> None:
             conn.execute("CREATE INDEX idx_stops_lat_lon ON stops(stop_lat, stop_lon)")
             conn.execute("CREATE UNIQUE INDEX idx_routes_route_id ON routes(route_id)")
             conn.execute("CREATE INDEX idx_routes_short_name ON routes(route_short_name)")
+            conn.execute("CREATE INDEX idx_routes_office_line ON routes(office_line_id)")
             conn.execute("CREATE INDEX idx_patterns_route_idx ON route_patterns(route_idx)")
             conn.execute(
                 "CREATE INDEX idx_rps_stop_idx ON route_pattern_stops(stop_idx, pattern_id)"
@@ -853,7 +1419,6 @@ def build_database(gtfs_path: Path, output_path: Path) -> None:
             conn.execute("VACUUM")
             conn.execute("ANALYZE")
 
-            # Integrity and exact timing round-trip verification
             integrity = conn.execute("PRAGMA integrity_check").fetchone()[0]
             if integrity != "ok":
                 raise RuntimeError(f"SQLite integrity check failed: {integrity}")
@@ -864,6 +1429,10 @@ def build_database(gtfs_path: Path, output_path: Path) -> None:
                 raise RuntimeError(
                     f"Pattern/schedule count mismatch: {p_count_db} vs {s_count_db}"
                 )
+
+            fare_count_db = conn.execute("SELECT COUNT(*) FROM fare_tiers").fetchone()[0]
+            if fare_count_db < 2:
+                raise RuntimeError("Missing fare_tiers rows")
 
             for p_id, expected_start, expected_cal, expected_prof, expected_times in sample_checks:
                 row = conn.execute(
@@ -912,9 +1481,21 @@ def build_database(gtfs_path: Path, output_path: Path) -> None:
                             f"got {(arr_val, dep_val)}, expected {expected_times[stop_idx]}"
                         )
 
+            for sh_idx, expected_pts in sample_shape_checks:
+                sh_row = conn.execute(
+                    "SELECT geom FROM shape_geoms WHERE shape_idx = ?",
+                    (sh_idx,),
+                ).fetchone()
+                if not sh_row:
+                    raise RuntimeError(f"Missing shape_geoms for shape_idx {sh_idx}")
+                decoded_pts = decode_shape_blob(bytes(sh_row[0]))
+                if decoded_pts != expected_pts:
+                    raise RuntimeError(f"Shape round-trip verification failed for {sh_idx}")
+
             print(
                 f"Done! Stops: {len(final_stops_rows):,}, Routes: {len(final_routes_rows):,}, "
                 f"Patterns: {len(pattern_rows):,}, Profiles: {len(profile_list):,}, "
+                f"Shapes: {len(shape_geoms_rows):,}, PatternShapes: {len(pattern_shape_rows):,}, "
                 f"Trips: {total_trips_encoded:,}"
             )
             print(f"Database created: {output_path} ({output_path.stat().st_size:,} bytes)")
@@ -929,15 +1510,19 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--gtfs", required=True, help="Path to GTFS ZIP archive")
     parser.add_argument("--output", required=True, help="Path to output SQLite database")
+    parser.add_argument("--route-networks", required=False, default=None, help="Path to RouteNetworksByDate.zip or ClusterToLine.zip")
+    parser.add_argument("--tariff", required=False, default=None, help="Path to tarrif_2022.zip")
     args = parser.parse_args()
 
     gtfs_path = Path(args.gtfs)
     output_path = Path(args.output)
+    route_networks_path = Path(args.route_networks) if args.route_networks else None
+    tariff_path = Path(args.tariff) if args.tariff else None
 
     if not gtfs_path.is_file():
         raise FileNotFoundError(f"GTFS ZIP not found: {gtfs_path}")
 
-    build_database(gtfs_path, output_path)
+    build_database(gtfs_path, output_path, route_networks_path, tariff_path)
 
 
 if __name__ == "__main__":
