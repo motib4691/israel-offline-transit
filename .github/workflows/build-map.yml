@@ -344,20 +344,37 @@ jobs:
           end
           EOF
 
-      - name: Generate PMTiles vector map using Tilemaker
+      - name: Generate PMTiles vector map using Tilemaker and go-pmtiles
         shell: bash
         run: |
           set -euo pipefail
-          echo "Generating PMTiles vector map using Docker..."
+          echo "Generating MBTiles vector map using Tilemaker (in-memory)..."
 
           docker run --rm \
             -v "$(pwd)/build:/data" \
             ghcr.io/systemed/tilemaker:master \
             /data/israel.osm.pbf \
-            --output=/data/map-pack/israel-basemap.pmtiles \
+            --output=/data/israel-basemap.mbtiles \
             --config=/data/map_config.json \
-            --process=/data/map_process.lua \
-            --store=/data/store
+            --process=/data/map_process.lua
+
+          PMTILES_VERSION="1.31.2"
+          echo "Downloading official go-pmtiles v${PMTILES_VERSION}..."
+          curl -fL --retry 3 --retry-delay 5 \
+            "https://github.com/protomaps/go-pmtiles/releases/download/v${PMTILES_VERSION}/go-pmtiles_${PMTILES_VERSION}_Linux_x86_64.tar.gz" \
+            -o build/go-pmtiles.tar.gz
+          tar -xzf build/go-pmtiles.tar.gz -C build pmtiles
+          chmod +x build/pmtiles
+          rm -f build/go-pmtiles.tar.gz
+
+          echo "Converting MBTiles to optimized PMTiles..."
+          ./build/pmtiles convert build/israel-basemap.mbtiles build/map-pack/israel-basemap.pmtiles
+
+          echo "Verifying PMTiles archive integrity..."
+          ./build/pmtiles verify build/map-pack/israel-basemap.pmtiles
+          ./build/pmtiles show build/map-pack/israel-basemap.pmtiles
+
+          rm -f build/israel-basemap.mbtiles build/pmtiles
 
       - name: Generate GraphHopper walking routing graph (8.0)
         shell: bash
@@ -425,7 +442,7 @@ jobs:
                       .putObject("datareader.file", osmFile)
                       .putObject("graph.location", graphDir)
                       .putObject("import.osm.ignored_highways", "motorway,trunk")
-                      .putObject("prepare.min_network_size", 400)
+                      .putObject("prepare.min_network_size", 20)
                       .setProfiles(Collections.singletonList(footProfile));
 
                   GraphHopper hopper = new GraphHopper().init(ghConfig);
