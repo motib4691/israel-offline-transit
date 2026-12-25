@@ -1,0 +1,123 @@
+name: Check New Transit Agencies
+
+on:
+  workflow_run:
+    workflows: ["Update Israeli Transit Data"]
+    types:
+      - completed
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  check-agencies:
+    name: Check for new transit agencies
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download latest transit database from release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p tmp_check
+          gh release download transit-data \
+            --pattern "israel-transit.sqlite.gz" \
+            --dir tmp_check \
+            --clobber
+          gzip -d -f tmp_check/israel-transit.sqlite.gz
+
+      - name: Compare agencies and open issue if new found
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json
+          import sqlite3
+          import subprocess
+          from pathlib import Path
+
+          db_path = Path("tmp_check/israel-transit.sqlite")
+          known_path = Path("known_agencies.json")
+
+          conn = sqlite3.connect(db_path)
+          current_agencies = {
+              str(row[0]): str(row[1])
+              for row in conn.execute("SELECT agency_id, agency_name FROM agency ORDER BY agency_id")
+          }
+          conn.close()
+
+          first_run = not known_path.exists()
+          if first_run:
+              known_agencies = {}
+          else:
+              known_agencies = json.loads(known_path.read_text(encoding="utf-8"))
+
+          new_agencies = {
+              aid: name for aid, name in current_agencies.items()
+              if aid not in known_agencies
+          }
+
+          merged = {**known_agencies, **current_agencies}
+          known_path.write_text(
+              json.dumps(dict(sorted(merged.items())), ensure_ascii=False, indent=2) + "\n",
+              encoding="utf-8",
+          )
+
+          if first_run:
+              print(f"First run: initialized known_agencies.json with {len(current_agencies)} agencies.")
+              raise SystemExit(0)
+
+          if not new_agencies:
+              print("No new transit agencies detected.")
+              raise SystemExit(0)
+
+          print(f"NEW AGENCIES FOUND: {new_agencies}")
+
+          lines = [
+              "בבנייה השבועית של קובץ נתוני התחבורה זוהו מפעיל/ים חדשים שלא הופיעו בעבר במאגר:",
+              "",
+          ]
+          for aid, name in sorted(new_agencies.items()):
+              lines.append(f"- **מזהה מפעיל (`agency_id`):** `{aid}` | **שם:** {name}")
+
+          lines.extend([
+              "",
+              "כדאי לבדוק את התצוגה והלוגו עבור המפעיל החדש באפליקציה.",
+          ])
+
+          title = f"התראה: זוהה מפעיל תחבורה חדש ({len(new_agencies)})"
+          body = "\n".join(lines)
+
+          subprocess.run(
+              ["gh", "issue", "create", "--title", title, "--body", body],
+              check=True,
+          )
+          print("GitHub Issue created successfully.")
+          PY
+
+      - name: Commit updated known_agencies.json
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "$(git status --porcelain known_agencies.json)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add known_agencies.json
+            git commit -m "Update known transit agencies"
+            git push
+          fi
+
+      - name: Cleanup
+        if: always()
+        shell: bash
+        run: rm -rf tmp_check
