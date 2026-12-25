@@ -374,6 +374,44 @@ jobs:
           ./build/pmtiles verify build/map-pack/israel-basemap.pmtiles
           ./build/pmtiles show build/map-pack/israel-basemap.pmtiles
 
+          echo "Diagnosing Jerusalem tiles inside MBTiles..."
+          python3 - << 'PYEOF'
+          import math, sqlite3
+          conn = sqlite3.connect("build/israel-basemap.mbtiles")
+          cur = conn.cursor()
+          print("=== Total tiles per zoom ===")
+          for z, cnt, avg_b, min_b, max_b in cur.execute(
+              "SELECT zoom_level, COUNT(*), ROUND(AVG(length(tile_data))), MIN(length(tile_data)), MAX(length(tile_data)) FROM tiles GROUP BY zoom_level ORDER BY zoom_level"
+          ):
+              print(f"z{z}: count={cnt}, avg={avg_b}B, min={min_b}B, max={max_b}B")
+
+          def latlon_to_xyz(lat, lon, z):
+              n = 1 << z
+              x = int((lon + 180.0) / 360.0 * n)
+              lr = math.radians(lat)
+              y = int((1.0 - math.asinh(math.tan(lr)) / math.pi) / 2.0 * n)
+              return x, y
+
+          print("=== Central Jerusalem tiles (31.76-31.80N, 35.19-35.24E) ===")
+          for z in (12, 13, 14):
+              x1, y1 = latlon_to_xyz(31.80, 35.19, z)
+              x2, y2 = latlon_to_xyz(31.76, 35.24, z)
+              print(f"--- Zoom {z} (x:{x1}..{x2}, y:{y1}..{y2}) ---")
+              for x in range(min(x1, x2), max(x1, x2) + 1):
+                  for y in range(min(y1, y2), max(y1, y2) + 1):
+                      tms_y = (1 << z) - 1 - y
+                      row = cur.execute(
+                          "SELECT length(tile_data) FROM tiles WHERE zoom_level=? AND tile_column=? AND tile_row=?",
+                          (z, x, tms_y)
+                      ).fetchone()
+                      if row is None:
+                          print(f"  z{z}/{x}/{y}: MISSING <<<")
+                      else:
+                          sz = row[0]
+                          flag = " <<< TINY!" if sz < 1000 else ""
+                          print(f"  z{z}/{x}/{y}: {sz}B{flag}")
+          conn.close()
+          PYEOF
           rm -f build/israel-basemap.mbtiles build/pmtiles
 
       - name: Generate GraphHopper walking routing graph (8.0)
