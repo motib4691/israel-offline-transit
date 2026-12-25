@@ -216,7 +216,7 @@ def _perpendicular_distance_meters(
 
 def simplify_shape_points(
     points: list[tuple[float, float]],
-    tolerance_meters: float = 18.0,
+    tolerance_meters: float = 10.0,
 ) -> list[tuple[float, float]]:
     n = len(points)
     if n <= 2:
@@ -1010,7 +1010,7 @@ def build_database(
                 def flush_shape(sh_idx: int | None, pts: list[tuple[float, float]]) -> None:
                     if sh_idx is None or len(pts) < 2:
                         return
-                    simplified = simplify_shape_points(pts, tolerance_meters=18.0)
+                    simplified = simplify_shape_points(pts, tolerance_meters=10.0)
                     if len(simplified) < 2:
                         return
                     blob = encode_shape_blob(simplified)
